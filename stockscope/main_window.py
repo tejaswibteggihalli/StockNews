@@ -1,355 +1,184 @@
-"""StockScope main window (Person 1).
-
-Expected data interface (from data_provider.fetch_history):
-    {"symbol", "period", "currency", "latest_close", "change", "change_pct",
-     "latest_volume", "records": [{"date","open","high","low","close","volume"}],
-     "fetched_at"}
-"""
-from __future__ import annotations
-
-from PySide6.QtCore import Qt, QThread, Signal
+import json
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QListWidget, QMainWindow, QMessageBox, QPushButton,
-    QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
+    QPushButton, QComboBox, QTableWidget, QTableWidgetItem, QTextEdit,
+    QMessageBox, QFileDialog, QProgressBar, QSplitter, QListWidget,
+    QListWidgetItem, QTabWidget
 )
+from stockscope.worker import FetchWorker
+from stockscope.storage import load_watchlist, save_watchlist
+from stockscope.exporter import export_csv
+from stockscope.chart_widget import PriceChart
 
-from . import data_provider
-from .chart_widget import PriceChart
-
-from .exporter import export_csv, export_json, validate_records
-from .storage import add_symbol, list_symbols, remove_symbol
-
-PERIODS = ["1W", "1M", "3M", "6M", "1Y", "5Y"]
-DEFAULT_WATCHLIST = ["AAPL", "MSFT", "TCS.NS", "INFY.NS"]
-CURRENCY = {"INR": "₹", "USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥"}
-COLUMNS = ["Date", "Open", "High", "Low", "Close", "Volume"]
-
-STYLE = """
-QWidget { background:#0f141b; color:#d7e0ea; font-family:'Segoe UI','Helvetica Neue',sans-serif; font-size:13px; }
-QFrame#panel { background:#151c26; border:1px solid #243040; border-radius:6px; }
-QLabel#brand { font-size:20px; font-weight:700; letter-spacing:1px; color:#4cc9f0; }
-QLabel#subtitle, QLabel#statLabel { color:#7d8fa3; }
-QLabel#statValue { font-size:20px; font-weight:600; }
-QLabel#error { color:#ff6b6b; }
-QLineEdit, QComboBox { background:#0f141b; border:1px solid #2c3a4d; border-radius:4px; padding:6px 8px; }
-QLineEdit:focus, QComboBox:focus { border-color:#4cc9f0; }
-QPushButton { background:#1d2735; border:1px solid #2c3a4d; border-radius:4px; padding:6px 14px; }
-QPushButton:hover { background:#26344a; }
-QPushButton:focus { border-color:#4cc9f0; }
-QPushButton#primary { background:#4cc9f0; color:#08121a; font-weight:600; border:none; }
-QPushButton#primary:disabled { background:#2c3a4d; color:#7d8fa3; }
-QListWidget, QTableWidget { background:#151c26; border:1px solid #243040; gridline-color:#1f2a3a; alternate-background-color:#121923; }
-QListWidget::item:selected, QTableWidget::item:selected { background:#24425a; color:#ffffff; }
-QHeaderView::section { background:#1d2735; color:#9fb0c3; border:none; padding:6px; }
-"""
-
-
-class _NumItem(QTableWidgetItem):
-    """Table cell that sorts by number but shows formatted text."""
-
-    def __init__(self, text: str, value: float):
-        super().__init__(text)
-        self._value = value
-        self.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-
-    def __lt__(self, other):
-        if isinstance(other, _NumItem):
-            return self._value < other._value
-        return super().__lt__(other)
-
-
-class _FetchThread(QThread):
-    succeeded = Signal(dict)
-    failed = Signal(str)
-
-    def __init__(self, symbol: str, period: str):
-        super().__init__()
-        self.symbol, self.period = symbol, period
-
-    def run(self):
-        try:
-            self.succeeded.emit(data_provider.fetch_history(self.symbol, self.period))
-        except Exception as exc:  # surface any provider error to the UI
-            self.failed.emit(str(exc) or exc.__class__.__name__)
-
+STYLE = (
+    "QWidget{background:#10141d;color:#e8edf5;font-size:13px}"
+    "QLabel#Title{font-size:26px;font-weight:700;color:#65e6c2}"
+    "QLabel#Muted{color:#aab5c7}"
+    "QLineEdit,QComboBox,QTextEdit,QListWidget,QTableWidget{background:#171e2a;border:1px solid #30394a;border-radius:6px;padding:7px}"
+    "QPushButton{background:#1d8b78;border:0;border-radius:6px;padding:9px 14px;font-weight:600}"
+    "QPushButton:hover{background:#27a58f}"
+    "QPushButton:disabled{background:#3b4655;color:#aaa}"
+    "QHeaderView::section{background:#202838;padding:7px;border:0}"
+    "QTabWidget::pane{border:1px solid #30394a}"
+    "QTabBar::tab{background:#171e2a;padding:9px 14px}"
+    "QTabBar::tab:selected{background:#286b60}"
+    "QProgressBar{border:1px solid #30394a;border-radius:5px;text-align:center}"
+    "QProgressBar::chunk{background:#1d8b78;border-radius:4px}"
+)
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("StockScope")
-        self.resize(1200, 780)
+        self.setWindowTitle("StockScope — Stock Market Scraper")
+        self.resize(1180, 780)
+        self.setMinimumSize(900, 620)
         self.setStyleSheet(STYLE)
-        self._thread: _FetchThread | None = None
-        self._data: dict | None = None
-        self._build_ui()
-        self._load_watchlist()
+        self.results = {}
+        self.worker = None
+        self.watchlist = load_watchlist()
 
-    # ---------- layout ----------
-    def _build_ui(self):
-        root = QWidget()
-        outer = QVBoxLayout(root)
-        outer.setContentsMargins(14, 12, 14, 12)
-
+        central = QWidget()
+        self.setCentralWidget(central)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(20, 16, 20, 16)
         header = QHBoxLayout()
-        brand = QLabel("StockScope"); brand.setObjectName("brand")
-        sub = QLabel("Market data dashboard"); sub.setObjectName("subtitle")
-        header.addWidget(brand); header.addWidget(sub); header.addStretch()
+        title = QLabel("STOCKSCOPE"); title.setObjectName("Title")
+        tagline = QLabel("MARKET DATA  •  WATCHLIST  •  PRICE HISTORY"); tagline.setObjectName("Muted")
+        self.status = QLabel("READY")
+        header.addWidget(title); header.addWidget(tagline); header.addStretch(); header.addWidget(self.status)
         outer.addLayout(header)
 
-        split = QSplitter(Qt.Horizontal)
-        split.addWidget(self._build_watchlist())
-        split.addWidget(self._build_main())
-        split.setStretchFactor(1, 1)
-        split.setSizes([220, 980])
-        outer.addWidget(split, 1)
-        self.setCentralWidget(root)
-        self.statusBar().showMessage("Ready")
+        search = QHBoxLayout()
+        self.symbol_input = QLineEdit()
+        self.symbol_input.setPlaceholderText("Tickers separated by commas: AAPL, RELIANCE.NS, TCS.NS")
+        self.symbol_input.returnPressed.connect(self.fetch)
+        self.period = QComboBox(); self.period.addItems(["1D", "5D", "1M", "3M", "6M", "1Y", "5Y"])
+        self.period.setCurrentText("1M")
+        self.fetch_button = QPushButton("Fetch prices"); self.fetch_button.clicked.connect(self.fetch)
+        search.addWidget(self.symbol_input, 4); search.addWidget(self.period); search.addWidget(self.fetch_button)
+        outer.addLayout(search)
+        self.progress = QProgressBar(); self.progress.setRange(0, 1); outer.addWidget(self.progress)
 
-    def _panel(self) -> tuple[QFrame, QVBoxLayout]:
-        frame = QFrame(); frame.setObjectName("panel")
-        lay = QVBoxLayout(frame); lay.setContentsMargins(12, 12, 12, 12)
-        return frame, lay
+        splitter = QSplitter(Qt.Horizontal)
+        left = QWidget(); left_layout = QVBoxLayout(left)
+        left_layout.addWidget(QLabel("WATCHLIST"))
+        self.watchlist_widget = QListWidget()
+        self.watchlist_widget.itemDoubleClicked.connect(self.fetch_watchlist_item)
+        left_layout.addWidget(self.watchlist_widget, 1)
+        buttons = QHBoxLayout()
+        add = QPushButton("Add"); remove = QPushButton("Remove")
+        add.clicked.connect(self.add_watchlist); remove.clicked.connect(self.remove_watchlist)
+        buttons.addWidget(add); buttons.addWidget(remove); left_layout.addLayout(buttons)
+        fetch_watch = QPushButton("Fetch watchlist"); fetch_watch.clicked.connect(self.fetch_watchlist)
+        left_layout.addWidget(fetch_watch)
+        splitter.addWidget(left)
 
-    def _build_watchlist(self) -> QWidget:
-        frame, lay = self._panel()
-        lay.addWidget(QLabel("Watchlist"))
-        self.watch = QListWidget()
-        self.watch.itemClicked.connect(lambda it: self._select_symbol(it.text()))
-        self.watch.itemDoubleClicked.connect(lambda it: self._select_symbol(it.text(), fetch=True))
-        lay.addWidget(self.watch, 1)
-        row = QHBoxLayout()
-        add = QPushButton("Add"); add.clicked.connect(self.add_to_watchlist)
-        rem = QPushButton("Remove"); rem.clicked.connect(self.remove_from_watchlist)
-        row.addWidget(add); row.addWidget(rem)
-        lay.addLayout(row)
-        return frame
+        right = QWidget(); right_layout = QVBoxLayout(right)
+        self.tabs = QTabWidget(); right_layout.addWidget(self.tabs)
+        overview = QWidget(); overview_layout = QVBoxLayout(overview)
+        self.summary = QLabel("Fetch a ticker to view its latest available data.")
+        self.summary.setWordWrap(True); overview_layout.addWidget(self.summary)
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["Date/time", "Open", "High", "Low", "Close", "Volume"])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        overview_layout.addWidget(self.table, 1)
+        export = QPushButton("Export displayed ticker to CSV"); export.clicked.connect(self.export_selected)
+        overview_layout.addWidget(export)
+        self.tabs.addTab(overview, "Price history")
+        chart_page = QWidget(); chart_layout = QVBoxLayout(chart_page)
+        self.chart = PriceChart(); chart_layout.addWidget(self.chart)
+        self.tabs.addTab(chart_page, "Chart")
+        self.raw = QTextEdit(); self.raw.setReadOnly(True); self.tabs.addTab(self.raw, "Raw data")
+        splitter.addWidget(right); splitter.setSizes([230, 900])
+        outer.addWidget(splitter, 1)
 
-    def _build_main(self) -> QWidget:
-        wrap = QWidget()
-        col = QVBoxLayout(wrap); col.setContentsMargins(0, 0, 0, 0)
+        self.log = QTextEdit(); self.log.setReadOnly(True); self.log.setMaximumHeight(85)
+        self.log.setPlaceholderText("Activity log…"); outer.addWidget(self.log)
+        note = QLabel("Educational market-data viewer • Data may be delayed • Not investment advice")
+        note.setObjectName("Muted"); outer.addWidget(note)
+        self.refresh_watchlist()
 
-        # search + stats
-        top, tl = self._panel()
-        row = QHBoxLayout()
-        self.search = QLineEdit(); self.search.setPlaceholderText("Ticker, e.g. RELIANCE.NS")
-        self.search.returnPressed.connect(self.fetch)
-        self.period = QComboBox(); self.period.addItems(PERIODS); self.period.setCurrentText("1M")
-        self.fetch_btn = QPushButton("Fetch"); self.fetch_btn.setObjectName("primary")
-        self.fetch_btn.clicked.connect(self.fetch)
-        row.addWidget(self.search, 1); row.addWidget(self.period); row.addWidget(self.fetch_btn)
-        tl.addLayout(row)
+    def log_line(self, message):
+        self.log.append(message)
 
-        self.error = QLabel(""); self.error.setObjectName("error"); self.error.setWordWrap(True)
-        self.error.hide(); tl.addWidget(self.error)
+    def refresh_watchlist(self):
+        self.watchlist_widget.clear()
+        for symbol in self.watchlist:
+            self.watchlist_widget.addItem(QListWidgetItem(symbol))
 
-        stats = QHBoxLayout()
-        self.v_price, self.v_change, self.v_volume = (self._stat(stats, n) for n in ("Price", "Change", "Volume"))
-        tl.addLayout(stats)
-        col.addWidget(top)
+    def add_watchlist(self):
+        symbols = [x.strip().upper() for x in self.symbol_input.text().split(",") if x.strip()]
+        if not symbols:
+            QMessageBox.information(self, "Ticker required", "Enter a ticker first."); return
+        self.watchlist = sorted(set(self.watchlist + symbols))
+        save_watchlist(self.watchlist); self.refresh_watchlist()
 
-        # chart
-        chart_frame, cl = self._panel()
-        opts = QHBoxLayout()
-        self.avg_box = QCheckBox("Show 20 / 50-day averages"); self.avg_box.setChecked(True)
-        self.avg_box.toggled.connect(self._redraw_chart)
-        opts.addStretch(); opts.addWidget(self.avg_box)
-        cl.addLayout(opts)
-        self.chart = PriceChart()
-        cl.addWidget(self.chart, 1)
-        col.addWidget(chart_frame, 3)
+    def remove_watchlist(self):
+        item = self.watchlist_widget.currentItem()
+        if not item: return
+        self.watchlist = [x for x in self.watchlist if x != item.text()]
+        save_watchlist(self.watchlist); self.refresh_watchlist()
 
-        # table
-        table_frame, bl = self._panel()
-        frow = QHBoxLayout()
-        self.filter_text = QLineEdit(); self.filter_text.setPlaceholderText("Filter by date, e.g. 2026-10")
-        self.filter_text.textChanged.connect(self._fill_table)
-        self.filter_dir = QComboBox(); self.filter_dir.addItems(["All days", "Up days", "Down days"])
-        self.filter_dir.currentIndexChanged.connect(self._fill_table)
-        self.row_count = QLabel(""); self.row_count.setObjectName("statLabel")
-        frow.addWidget(self.filter_text, 1); frow.addWidget(self.filter_dir); frow.addWidget(self.row_count)
-        self.csv_btn = QPushButton("Export CSV"); self.json_btn = QPushButton("Export JSON")
-        for btn, kind in ((self.csv_btn, "csv"), (self.json_btn, "json")):
-            btn.setEnabled(False)
-            btn.clicked.connect(lambda _=False, k=kind: self._export(k))
-            frow.addWidget(btn)
-        bl.addLayout(frow)
-        self.table = QTableWidget(0, len(COLUMNS))
-        self.table.setHorizontalHeaderLabels(COLUMNS)
-        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setAlternatingRowColors(True)
-        self.table.verticalHeader().hide()
-        self.table.setSortingEnabled(True)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        bl.addWidget(self.table, 1)
-        col.addWidget(table_frame, 3)
-        return wrap
+    def fetch_watchlist_item(self, item):
+        self.symbol_input.setText(item.text()); self.fetch()
 
-    def _stat(self, layout: QHBoxLayout, name: str) -> QLabel:
-        box = QVBoxLayout()
-        label = QLabel(name); label.setObjectName("statLabel")
-        value = QLabel("–"); value.setObjectName("statValue")
-        box.addWidget(label); box.addWidget(value)
-        layout.addLayout(box)
-        return value
+    def fetch_watchlist(self):
+        self.symbol_input.setText(", ".join(self.watchlist)); self.fetch()
 
-    # ---------- watchlist (Person 3's storage API) ----------
-    def _load_watchlist(self):
-        if not list_symbols():  # first launch: seed defaults
-            for sym in DEFAULT_WATCHLIST:
-                add_symbol(sym)
-        self._refresh_watchlist()
-
-    def _refresh_watchlist(self):
-        self.watch.clear()
-        self.watch.addItems(list_symbols())
-
-    def add_to_watchlist(self):
-        sym = self.search.text().strip()
-        if not sym:
-            self._show_error("Type a ticker in the search box, then press Add.")
-            return
-        if add_symbol(sym):
-            self._hide_error()
-            self._refresh_watchlist()
-        else:
-            self.statusBar().showMessage(f"{sym.upper()} is already in the watchlist", 4000)
-
-    def remove_from_watchlist(self):
-        item = self.watch.currentItem()
-        if item is None:
-            self._show_error("Select a ticker in the watchlist to remove it.")
-            return
-        remove_symbol(item.text())
-        self._refresh_watchlist()
-
-    def _select_symbol(self, symbol: str, fetch: bool = False):
-        self.search.setText(symbol)
-        if fetch:
-            self.fetch()
-
-    # ---------- fetching ----------
     def fetch(self):
-        symbol = self.search.text().strip().upper()
-        if not symbol:
-            self._show_error("Enter a ticker symbol first, such as RELIANCE.NS or AAPL.")
-            return
-        if self._thread is not None and self._thread.isRunning():
-            return
-        self._hide_error()
-        self.fetch_btn.setEnabled(False)
-        self.statusBar().showMessage(f"Fetching {symbol}…")
-        self._thread = _FetchThread(symbol, self.period.currentText())
-        self._thread.succeeded.connect(self._on_data)
-        self._thread.failed.connect(self._on_error)
-        self._thread.finished.connect(lambda: self.fetch_btn.setEnabled(True))
-        self._thread.start()
+        symbols = list(dict.fromkeys(x.strip().upper() for x in self.symbol_input.text().split(",") if x.strip()))
+        if not symbols:
+            QMessageBox.warning(self, "Missing ticker", "Enter one or more ticker symbols."); return
+        if self.worker and self.worker.isRunning():
+            QMessageBox.information(self, "Busy", "A fetch is already running."); return
+        self.results = {}; self.table.setRowCount(0); self.raw.clear()
+        self.summary.setText("Fetching market data…")
+        self.progress.setRange(0, 0); self.fetch_button.setEnabled(False); self.status.setText("FETCHING")
+        self.log_line(f"Fetching {', '.join(symbols)} for {self.period.currentText()}.")
+        self.worker = FetchWorker(symbols, self.period.currentText())
+        self.worker.progress.connect(self.log_line)
+        self.worker.result_ready.connect(self.show_result)
+        self.worker.error_ready.connect(self.show_error)
+        self.worker.finished_all.connect(self.fetch_finished)
+        self.worker.start()
 
-    def _on_error(self, message: str):
-        sym = self.search.text().strip().upper()
-        self._show_error(f"Could not load {sym}: {message}. Check the symbol (Indian stocks end in .NS or .BO) and your connection.")
-        self.statusBar().showMessage("Fetch failed", 5000)
+    def show_result(self, result):
+        symbol = result["symbol"]; self.results[symbol] = result
+        change, pct = result.get("change"), result.get("change_pct")
+        change_text = "n/a" if change is None else f"{change:+.3f} ({pct:+.2f}%)"
+        self.summary.setText(
+            f"{symbol} | Latest available close: {result.get('latest_close')} {result.get('currency','')} "
+            f"| Previous-bar change: {change_text} | Volume: {result.get('latest_volume')} "
+            f"| Fetched: {result.get('fetched_at')}"
+        )
+        self.table.setRowCount(0)
+        for data in reversed(result.get("records", [])):
+            row = self.table.rowCount(); self.table.insertRow(row)
+            vals = [data.get("date"), data.get("open"), data.get("high"),
+                    data.get("low"), data.get("close"), data.get("volume")]
+            for col, value in enumerate(vals):
+                cell = QTableWidgetItem("" if value is None else str(value))
+                cell.setFlags(cell.flags() & ~Qt.ItemIsEditable)
+                self.table.setItem(row, col, cell)
+        self.chart.plot_result(result)
+        self.raw.setPlainText(json.dumps(result, indent=2, ensure_ascii=False))
+        self.log_line(f"Loaded {len(result.get('records', []))} rows for {symbol}.")
 
-    def _on_data(self, data: dict):
-        if not data or not data.get("records"):
-            self._show_error(f"No data found for {data.get('symbol', 'that ticker') if data else 'that ticker'}. Check the symbol and try another period.")
-            self.statusBar().showMessage("No data", 5000)
-            return
-        self._data = data
-        cur = CURRENCY.get(str(data.get("currency", "")).upper(), "")
-        self.v_price.setText(_fmt(data.get("latest_close"), cur))
-        pct = data.get("change_pct")
-        chg = data.get("change")
-        if pct is not None:
-            color = "#2ecc71" if pct >= 0 else "#ff6b6b"
-            self.v_change.setText(f"{pct:+.2f}%" + (f"  ({chg:+,.2f})" if chg is not None else ""))
-            self.v_change.setStyleSheet(f"color:{color};")
-        else:
-            self.v_change.setText("–"); self.v_change.setStyleSheet("")
-        vol = data.get("latest_volume")
-        self.v_volume.setText(f"{int(vol):,}" if vol is not None else "–")
-        self._redraw_chart()
-        self._fill_table()
-        self.csv_btn.setEnabled(True); self.json_btn.setEnabled(True)
-        self.statusBar().showMessage(
-            f"{data.get('symbol')} · {len(data['records'])} rows · fetched {data.get('fetched_at', '')}", 8000)
+    def show_error(self, symbol, message):
+        self.log_line(f"ERROR {symbol}: {message}")
+        self.summary.setText(f"Could not fetch {symbol}: {message}")
 
-    # ---------- display ----------
-    def _redraw_chart(self):
-        if self._data:
-            self.chart.plot_records(self._data["records"], self._data.get("symbol", ""),
-                                    self.avg_box.isChecked())
+    def fetch_finished(self):
+        self.progress.setRange(0, 1); self.progress.setValue(1)
+        self.fetch_button.setEnabled(True); self.status.setText("READY")
+        self.log_line("Fetch job finished.")
 
-    def _fill_table(self, *_):
-        if not self._data:
-            return
-        needle = self.filter_text.text().strip()
-        mode = self.filter_dir.currentText()
-        rows = []
-        for r in self._data["records"]:
-            r = {str(k).lower(): v for k, v in r.items()}
-            date = str(r.get("date", ""))[:10]
-            if needle and needle not in date:
-                continue
-            o, c = _num(r.get("open")), _num(r.get("close"))
-            if mode == "Up days" and not (c >= o):
-                continue
-            if mode == "Down days" and not (c < o):
-                continue
-            rows.append((date, o, _num(r.get("high")), _num(r.get("low")), c, _num(r.get("volume"))))
-
-        self.table.setSortingEnabled(False)
-        self.table.setRowCount(len(rows))
-        for i, (date, o, h, l, c, v) in enumerate(rows):
-            self.table.setItem(i, 0, QTableWidgetItem(date))
-            for j, val in enumerate((o, h, l, c), start=1):
-                self.table.setItem(i, j, _NumItem(f"{val:,.2f}", val))
-            self.table.setItem(i, 5, _NumItem(f"{int(v):,}", v))
-        self.table.setSortingEnabled(True)
-        self.table.sortByColumn(0, Qt.DescendingOrder)
-        self.row_count.setText(f"{len(rows)} of {len(self._data['records'])} rows")
-
-    # ---------- export (Person 3's exporter API) ----------
-    def _export(self, kind: str):
-        if not self._data:
-            return
-        records = self._data["records"]
-        ok, msg = validate_records(records)
-        if not ok:
-            self._show_error(f"Nothing to export: {msg}")
-            return
-        symbol, period = self._data.get("symbol", "stock"), self._data.get("period", "")
-        default = f"{symbol}_{period}.{kind}".replace("..", ".")
-        label = "CSV files (*.csv)" if kind == "csv" else "JSON files (*.json)"
-        path, _ = QFileDialog.getSaveFileName(self, f"Export {kind.upper()}", default, label)
-        if not path:
-            return
-        try:
-            if kind == "csv":
-                out = export_csv(symbol, records, path)
-            else:
-                out = export_json(symbol, records, path,
-                                  meta={"period": period, "currency": self._data.get("currency", "")})
-        except Exception as exc:
-            self._show_error(f"Export failed: {exc}")
-            return
-        self._hide_error()
-        self.statusBar().showMessage(f"Saved {out}", 8000)
-
-    def _show_error(self, text: str):
-        self.error.setText(text); self.error.show()
-
-    def _hide_error(self):
-        self.error.hide()
-
-
-def _num(value) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return float("nan")
-
-
-def _fmt(value, prefix: str = "") -> str:
-    return "–" if value is None else f"{prefix}{float(value):,.2f}"
+    def export_selected(self):
+        if not self.results:
+            QMessageBox.information(self, "No data", "Fetch a ticker first."); return
+        symbol = list(self.results)[-1]
+        path, _ = QFileDialog.getSaveFileName(self, "Export CSV", f"{symbol}-history.csv", "CSV files (*.csv)")
+        if path:
+            try: self.log_line("Exported " + export_csv(self.results[symbol], path))
+            except Exception as exc: QMessageBox.critical(self, "Export failed", str(exc))
