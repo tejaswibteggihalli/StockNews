@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QFrame, QHBoxLayout, QHeaderView,
+    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QListWidget, QMainWindow, QMessageBox, QPushButton,
     QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
@@ -17,10 +17,8 @@ from PySide6.QtWidgets import (
 from . import data_provider
 from .chart_widget import PriceChart
 
-try:  # Person 3's module; fall back gracefully if names differ.
-    from . import storage
-except Exception:  # pragma: no cover
-    storage = None
+from .exporter import export_csv, export_json, validate_records
+from .storage import add_symbol, list_symbols, remove_symbol
 
 PERIODS = ["1W", "1M", "3M", "6M", "1Y", "5Y"]
 DEFAULT_WATCHLIST = ["AAPL", "MSFT", "TCS.NS", "INFY.NS"]
@@ -170,6 +168,11 @@ class MainWindow(QMainWindow):
         self.filter_dir.currentIndexChanged.connect(self._fill_table)
         self.row_count = QLabel(""); self.row_count.setObjectName("statLabel")
         frow.addWidget(self.filter_text, 1); frow.addWidget(self.filter_dir); frow.addWidget(self.row_count)
+        self.csv_btn = QPushButton("Export CSV"); self.json_btn = QPushButton("Export JSON")
+        for btn, kind in ((self.csv_btn, "csv"), (self.json_btn, "json")):
+            btn.setEnabled(False)
+            btn.clicked.connect(lambda _=False, k=kind: self._export(k))
+            frow.addWidget(btn)
         bl.addLayout(frow)
         self.table = QTableWidget(0, len(COLUMNS))
         self.table.setHorizontalHeaderLabels(COLUMNS)
@@ -191,48 +194,35 @@ class MainWindow(QMainWindow):
         layout.addLayout(box)
         return value
 
-    # ---------- watchlist ----------
+    # ---------- watchlist (Person 3's storage API) ----------
     def _load_watchlist(self):
-        symbols = None
-        if storage is not None:
-            loader = getattr(storage, "load_watchlist", None)
-            if loader:
-                try:
-                    symbols = list(loader())
-                except Exception:
-                    symbols = None
+        if not list_symbols():  # first launch: seed defaults
+            for sym in DEFAULT_WATCHLIST:
+                add_symbol(sym)
+        self._refresh_watchlist()
+
+    def _refresh_watchlist(self):
         self.watch.clear()
-        self.watch.addItems(symbols if symbols else DEFAULT_WATCHLIST)
-
-    def _save_watchlist(self):
-        saver = getattr(storage, "save_watchlist", None) if storage else None
-        if saver:
-            try:
-                saver(self._watch_symbols())
-            except Exception as exc:
-                self.statusBar().showMessage(f"Could not save watchlist: {exc}", 5000)
-
-    def _watch_symbols(self) -> list[str]:
-        return [self.watch.item(i).text() for i in range(self.watch.count())]
+        self.watch.addItems(list_symbols())
 
     def add_to_watchlist(self):
-        sym = self.search.text().strip().upper()
+        sym = self.search.text().strip()
         if not sym:
             self._show_error("Type a ticker in the search box, then press Add.")
             return
-        if sym in self._watch_symbols():
-            self.statusBar().showMessage(f"{sym} is already in the watchlist", 4000)
-            return
-        self.watch.addItem(sym)
-        self._save_watchlist()
+        if add_symbol(sym):
+            self._hide_error()
+            self._refresh_watchlist()
+        else:
+            self.statusBar().showMessage(f"{sym.upper()} is already in the watchlist", 4000)
 
     def remove_from_watchlist(self):
         item = self.watch.currentItem()
         if item is None:
             self._show_error("Select a ticker in the watchlist to remove it.")
             return
-        self.watch.takeItem(self.watch.row(item))
-        self._save_watchlist()
+        remove_symbol(item.text())
+        self._refresh_watchlist()
 
     def _select_symbol(self, symbol: str, fetch: bool = False):
         self.search.setText(symbol)
@@ -281,6 +271,7 @@ class MainWindow(QMainWindow):
         self.v_volume.setText(f"{int(vol):,}" if vol is not None else "–")
         self._redraw_chart()
         self._fill_table()
+        self.csv_btn.setEnabled(True); self.json_btn.setEnabled(True)
         self.statusBar().showMessage(
             f"{data.get('symbol')} · {len(data['records'])} rows · fetched {data.get('fetched_at', '')}", 8000)
 
@@ -318,6 +309,33 @@ class MainWindow(QMainWindow):
         self.table.setSortingEnabled(True)
         self.table.sortByColumn(0, Qt.DescendingOrder)
         self.row_count.setText(f"{len(rows)} of {len(self._data['records'])} rows")
+
+    # ---------- export (Person 3's exporter API) ----------
+    def _export(self, kind: str):
+        if not self._data:
+            return
+        records = self._data["records"]
+        ok, msg = validate_records(records)
+        if not ok:
+            self._show_error(f"Nothing to export: {msg}")
+            return
+        symbol, period = self._data.get("symbol", "stock"), self._data.get("period", "")
+        default = f"{symbol}_{period}.{kind}".replace("..", ".")
+        label = "CSV files (*.csv)" if kind == "csv" else "JSON files (*.json)"
+        path, _ = QFileDialog.getSaveFileName(self, f"Export {kind.upper()}", default, label)
+        if not path:
+            return
+        try:
+            if kind == "csv":
+                out = export_csv(symbol, records, path)
+            else:
+                out = export_json(symbol, records, path,
+                                  meta={"period": period, "currency": self._data.get("currency", "")})
+        except Exception as exc:
+            self._show_error(f"Export failed: {exc}")
+            return
+        self._hide_error()
+        self.statusBar().showMessage(f"Saved {out}", 8000)
 
     def _show_error(self, text: str):
         self.error.setText(text); self.error.show()
